@@ -1,4 +1,4 @@
-import re
+
 import sqlite3
 import threading
 import tkinter as tk
@@ -7,6 +7,10 @@ from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
 import sys
+import json
+import re
+from urllib.parse import quote_plus
+from urllib.request import Request, urlopen
 
 
 BASE_DIR = str(Path(__file__).resolve().parent)
@@ -63,11 +67,30 @@ class VoiceDatabase:
         now = datetime.now().isoformat(timespec="seconds")
         keywords = " ".join(sorted(self.tokenize(question)))
         with self.lock:
-            self.connection.execute(
-                "INSERT INTO training(question, answer, keywords, source, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (question.strip(), answer.strip(), keywords, source, now),
-            )
+            question = question.strip()
+            answer = answer.strip()
+            existing = None
+            normalized_question = self.normalize(question)
+            for row in self.connection.execute(
+                "SELECT id, question FROM training"
+            ).fetchall():
+                if self.normalize(row[1]) == normalized_question:
+                    existing = row[0]
+                    break
+
+            if existing is not None:
+                self.connection.execute(
+                    "UPDATE training "
+                    "SET answer = ?, keywords = ?, source = ?, created_at = ? "
+                    "WHERE id = ?",
+                    (answer, keywords, source, now, existing),
+                )
+            else:
+                self.connection.execute(
+                    "INSERT INTO training(question, answer, keywords, source, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (question, answer, keywords, source, now),
+                )
             self.connection.commit()
 
     def add_conversation(self, user_text, bot_text, source="text"):
@@ -79,12 +102,21 @@ class VoiceDatabase:
             )
             self.connection.commit()
 
+    def clear_conversations(self):
+        with self.lock:
+            self.connection.execute("DELETE FROM conversations")
+            self.connection.commit()
+
     def find_answer(self, query):
         query = query.strip()
         if not query:
             return None
 
+        normalized_query = self.normalize(query)
         query_tokens = set(self.tokenize(query))
+        if not query_tokens:
+            return None
+
         with self.lock:
             rows = self.connection.execute(
                 "SELECT id, question, answer FROM training"
@@ -93,25 +125,29 @@ class VoiceDatabase:
         best_match = None
         best_score = 0.0
         for row_id, question, answer in rows:
+            normalized_question = self.normalize(question)
+            if normalized_query == normalized_question:
+                return (row_id, question, answer)
+
             question_tokens = set(self.tokenize(question))
-            overlap = len(query_tokens & question_tokens)
-            union = len(query_tokens | question_tokens)
-            token_score = overlap / union if union else 0.0
+            if not question_tokens:
+                continue
+
+            missing_query_tokens = query_tokens - question_tokens
+            missing_question_tokens = question_tokens - query_tokens
+
+            if missing_query_tokens or missing_question_tokens:
+                continue
+
             similarity = SequenceMatcher(
-                None, self.normalize(query), self.normalize(question)
+                None, normalized_query, normalized_question
             ).ratio()
-            substring_score = (
-                1.0
-                if query.lower() in question.lower()
-                or question.lower() in query.lower()
-                else 0.0
-            )
-            score = max(similarity, token_score, substring_score)
+            score = similarity
             if score > best_score:
                 best_score = score
                 best_match = (row_id, question, answer)
 
-        if best_score >= 0.35:
+        if best_score >= 0.88:
             return best_match
         return None
 
@@ -140,6 +176,77 @@ class LocalChatBot:
     def __init__(self, database):
         self.database = database
         self.pending_question = None
+        self.pending_answer = None
+        self.overwrite_mode = False
+        self.overwrite_question = None
+        self.awaiting_overwrite_question = False
+        self.correction_mode = False
+        self.correction_question = None
+        self.last_answer_question = None
+        self.last_answer_text = None
+        self.correction_mode = False
+        self.correction_question = None
+        self.last_answer_question = None
+        self.last_answer_text = None
+        self.last_candidate = None
+        self.last_web_query = None
+
+    def search_internet(self, query, max_results=3):
+        query = query.strip()
+        if not query:
+            return "Please enter something to search."
+
+        try:
+            instant_url = (
+                "https://api.duckduckgo.com/?"
+                + "q=" + quote_plus(query)
+                + "&format=json&no_html=1&skip_disambig=1"
+            )
+            request = Request(
+                instant_url,
+                headers={"User-Agent": "Mozilla/5.0 LocalVoiceChatBot"},
+            )
+            with urlopen(request, timeout=8) as response:
+                data = json.loads(response.read().decode("utf-8"))
+
+            if data.get("AbstractText"):
+                source = data.get("AbstractURL") or data.get("Heading") or "DuckDuckGo"
+                return (
+                    f"{data['AbstractText']}\n\n"
+                    f"Source: {source}"
+                )
+
+            google_url = "https://www.google.com/search?q=" + quote_plus(query)
+            request = Request(
+                google_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            )
+            with urlopen(request, timeout=8) as response:
+                html = response.read().decode("utf-8", errors="ignore")
+
+            titles = re.findall(r"<h3[^>]*>(.*?)</h3>", html, re.IGNORECASE | re.DOTALL)
+            cleaned_titles = []
+            for title in titles:
+                title = re.sub(r"<[^>]+>", "", title)
+                title = re.sub(r"\s+", " ", title).strip()
+                if title:
+                    cleaned_titles.append(title)
+                if len(cleaned_titles) >= max_results:
+                    break
+
+            if cleaned_titles:
+                results = "\n".join(
+                    f"{index}. {title}"
+                    for index, title in enumerate(cleaned_titles, start=1)
+                )
+                return (
+                    f"I found these Google results:\n{results}\n\n"
+                    f"Search: {google_url}"
+                )
+        except Exception as error:
+            return f"Internet search failed: {error}"
+
+        return f"No direct answer was found. Google search: https://www.google.com/search?q={quote_plus(query)}"
 
     def respond(self, user_text, source="text"):
         text = user_text.strip()
@@ -147,7 +254,209 @@ class LocalChatBot:
             return "Please say or type something."
 
         lowered = text.lower()
-        if lowered in {"/status", "status"}:
+        save_commands = {
+            "please save it",
+            "save it",
+            "save this",
+            "please save this",
+            "save the answer",
+            "please save the answer",
+        }
+        clear_commands = {
+            "clear",
+            "/clear",
+            "clear history",
+            "clear chat",
+            "clear the history",
+            "clear the chat",
+            "clear screen",
+        }
+        if lowered in save_commands:
+            if (
+                self.correction_mode
+                and self.correction_question
+                and self.pending_answer
+            ):
+                self.database.add_training(
+                    self.correction_question,
+                    self.pending_answer,
+                    source,
+                )
+                bot_text = "Corrected answer saved. The previous answer was replaced."
+                self.correction_mode = False
+                self.correction_question = None
+                self.pending_answer = None
+            elif self.overwrite_mode and self.overwrite_question and self.pending_answer:
+                self.database.add_training(
+                    self.overwrite_question,
+                    self.pending_answer,
+                    source,
+                )
+                bot_text = "Overwrite saved. The previous answer was replaced."
+                self.overwrite_mode = False
+                self.overwrite_question = None
+                self.awaiting_overwrite_question = False
+                self.pending_question = None
+                self.pending_answer = None
+            elif self.pending_question and self.pending_answer:
+                self.database.add_training(
+                    self.pending_question,
+                    self.pending_answer,
+                    source,
+                )
+                bot_text = "Saved. I updated or added the answer in the voice database."
+                self.pending_question = None
+                self.pending_answer = None
+            elif self.last_web_query and self.last_candidate:
+                self.database.add_training(
+                    self.last_web_query,
+                    self.last_candidate,
+                    source,
+                )
+                bot_text = "Saved the internet answer to the voice database."
+                self.last_candidate = None
+                self.last_web_query = None
+            elif self.last_candidate:
+                self.database.add_training(
+                    "remember",
+                    self.last_candidate,
+                    source,
+                )
+                bot_text = "Saved the latest result to the voice database."
+                self.last_candidate = None
+            else:
+                bot_text = "There is no recent result to save."
+        elif (
+            lowered in {
+                "the answer is wrong",
+                "that answer is wrong",
+                "answer is wrong",
+                "change the answer",
+                "change answer",
+                "correct the answer",
+                "change to correct answer",
+            }
+            or lowered.startswith("change the answer to ")
+            or lowered.startswith("change answer to ")
+            or lowered.startswith("correct the answer to ")
+        ):
+            if lowered.startswith("change the answer to "):
+                proposed_answer = text[len("change the answer to "):].strip()
+            elif lowered.startswith("change answer to "):
+                proposed_answer = text[len("change answer to "):].strip()
+            elif lowered.startswith("correct the answer to "):
+                proposed_answer = text[len("correct the answer to "):].strip()
+            else:
+                proposed_answer = ""
+
+            question = self.last_answer_question
+            if not question:
+                bot_text = "Which previous question do you want to correct?"
+                self.correction_mode = True
+                self.correction_question = None
+                self.pending_answer = proposed_answer or None
+            elif proposed_answer:
+                self.correction_mode = True
+                self.correction_question = question
+                self.pending_answer = proposed_answer
+                bot_text = (
+                    f"Corrected answer received for '{question}'. "
+                    "Say 'save it' to replace the wrong answer."
+                )
+            else:
+                self.correction_mode = True
+                self.correction_question = question
+                self.pending_answer = None
+                bot_text = "What is the correct answer?"
+        elif self.correction_mode and self.correction_question is None:
+            match = self.database.find_answer(text)
+            if not match:
+                bot_text = "I could not find that saved question."
+                self.correction_mode = False
+            else:
+                _, saved_question, old_answer = match
+                self.correction_question = saved_question
+                self.last_answer_question = saved_question
+                self.pending_answer = None
+                bot_text = (
+                    f"What is the correct answer for '{saved_question}'?"
+                    f"\n\nCurrent answer: {old_answer}"
+                )
+        elif self.correction_mode and self.correction_question and not self.pending_answer:
+            self.pending_answer = text
+            bot_text = (
+                "Correct answer received. Say 'save it' to replace "
+                "the wrong answer."
+            )
+        elif self.awaiting_overwrite_question:
+            match = self.database.find_answer(text)
+            if not match:
+                bot_text = "I could not find that saved question."
+                self.awaiting_overwrite_question = False
+            else:
+                _, saved_question, old_answer = match
+                self.awaiting_overwrite_question = False
+                self.overwrite_mode = True
+                self.overwrite_question = saved_question
+                self.pending_answer = None
+                bot_text = (
+                    f"Which new answer should replace this answer for "
+                    f'"{saved_question}"?\n\nPrevious answer: {old_answer}'
+                )
+        elif (
+            lowered == "overwrite"
+            or lowered == "overwrite answer"
+            or lowered == "overwrite the answer"
+            or lowered.startswith("overwrite the answer ")
+            or lowered.startswith("overwrite answer ")
+            or lowered.startswith("overwrite ")
+        ):
+            question = text
+            for prefix in (
+                "overwrite the answer of ",
+                "overwrite the answer for ",
+                "overwrite the answer to ",
+                "overwrite the answer ",
+                "overwrite answer ",
+                "overwrite ",
+            ):
+                if question.lower().startswith(prefix):
+                    question = question[len(prefix):].strip()
+                    break
+
+            if VoiceDatabase.normalize(question) in {
+                "overwrite",
+                "overwrite answer",
+                "overwrite the answer",
+            }:
+                question = ""
+
+            if not question:
+                self.awaiting_overwrite_question = True
+                bot_text = "Which question should I overwrite?"
+            else:
+                match = self.database.find_answer(question)
+                if not match:
+                    bot_text = "I could not find that saved question."
+                else:
+                    _, saved_question, old_answer = match
+                    self.overwrite_mode = True
+                    self.overwrite_question = saved_question
+                    self.pending_answer = None
+                    bot_text = (
+                        f"Which new answer should replace this answer for "
+                        f'"{saved_question}"?\n\nPrevious answer: {old_answer}'
+                    )
+        elif self.overwrite_mode and not self.pending_answer:
+            self.pending_answer = text
+            bot_text = (
+                "New answer received. Say 'save it' to overwrite "
+                "the previous answer."
+            )
+        elif lowered in {
+            "/status",
+            "status",
+        }:
             count = self.database.training_count()
             bot_text = (
                 f"I have {count} saved training item"
@@ -164,8 +473,27 @@ class LocalChatBot:
                 "Teach me with: teach: question | answer\n"
                 "You can also say: learn: question | answer\n"
                 "Or say: remember that <information>\n"
+                "Say 'please save it' to save the latest answer.\n"
+                "Say 'search for <topic>' or 'google <topic>' for internet search.\n"
                 "Ask me naturally, or use /status."
             )
+        elif (
+            lowered.startswith("search ")
+            or lowered.startswith("google ")
+            or lowered.startswith("search for ")
+            or lowered.startswith("look up ")
+        ):
+            if lowered.startswith("search for "):
+                query = text[len("search for "):].strip()
+            elif lowered.startswith("search "):
+                query = text[len("search "):].strip()
+            elif lowered.startswith("google "):
+                query = text[len("google "):].strip()
+            else:
+                query = text[len("look up "):].strip()
+            bot_text = self.search_internet(query)
+            self.last_candidate = bot_text
+            self.last_web_query = query
         elif (
             lowered.startswith("teach:")
             or lowered.startswith("teach ")
@@ -188,27 +516,39 @@ class LocalChatBot:
                 bot_text = "Saved to the voice database."
             else:
                 bot_text = "What should I save?"
-        elif lowered in {"clear", "/clear"}:
+        elif lowered in clear_commands:
             self.pending_question = None
-            bot_text = "I cleared the current learning step."
+            self.pending_answer = None
+            self.last_candidate = None
+            self.last_web_query = None
+            self.overwrite_mode = False
+            self.overwrite_question = None
+            self.awaiting_overwrite_question = False
+            self.database.clear_conversations()
+            bot_text = "History cleared."
         else:
             match = self.database.find_answer(text)
             if match:
                 _, question, answer = match
+                self.last_answer_question = question
+                self.last_answer_text = answer
                 bot_text = f"{answer}\n\nMatched: {question}"
             elif self.pending_question:
-                answer = text
-                question = self.pending_question
-                self.database.add_training(question, answer, source)
-                self.pending_question = None
-                bot_text = "Thank you. I saved that answer and will use it next time."
-            else:
+                self.pending_answer = text
                 bot_text = (
-                    "I do not have a saved answer for that yet. "
-                    "Teach me with: teach: question | answer"
+                    "I received the answer. "
+                    "Say 'please save it' to save it in the voice database."
+                )
+            else:
+                self.pending_question = text
+                self.pending_answer = None
+                bot_text = (
+                    "I could not find an exact match for that question. "
+                    "What answer should I give for this question?"
                 )
 
-        self.database.add_conversation(text, bot_text, source)
+        if lowered not in clear_commands:
+            self.database.add_conversation(text, bot_text, source)
         return bot_text
 
     def _teach(self, text, source="text"):
@@ -264,6 +604,7 @@ class LocalChatBot:
 
         if "|" not in payload:
             self.pending_question = payload
+            self.pending_answer = None
             return "What answer should I give to that question?"
 
         question, answer = payload.split("|", 1)
@@ -299,9 +640,18 @@ class ChatBotWindow:
         tk.Button(input_frame, text="Send", command=self.send_text).pack(
             side=tk.LEFT, padx=(6, 0)
         )
-        tk.Button(input_frame, text="Speak", command=self.start_voice).pack(
-            side=tk.LEFT, padx=(6, 0)
+        self.start_listening_button = tk.Button(
+            input_frame, text="Start Listening", command=self.start_voice
         )
+        self.start_listening_button.pack(side=tk.LEFT, padx=(6, 0))
+
+        self.stop_listening_button = tk.Button(
+            input_frame,
+            text="Stop Listening",
+            command=self.stop_voice,
+            state="disabled",
+        )
+        self.stop_listening_button.pack(side=tk.LEFT, padx=(6, 0))
 
         self._append("Bot", "Hello! I am ready. Type help or teach: question | answer.")
         self.input_box.focus_set()
@@ -321,13 +671,43 @@ class ChatBotWindow:
         self._append("You", user_text)
         response = self.bot.respond(user_text, source="text")
         self._append("Bot", response)
+        if self._is_clear_history_command(user_text):
+            self.database.clear_conversations()
+            self._clear_chat_screen()
+
+    def _is_clear_history_command(self, text):
+        return text.strip().lower() in {
+            "clear",
+            "/clear",
+            "clear history",
+            "clear chat",
+            "clear the history",
+            "clear the chat",
+            "clear screen",
+        }
+
+    def _clear_chat_screen(self):
+        self.chat.configure(state="normal")
+        self.chat.delete("1.0", tk.END)
+        self.chat.configure(state="disabled")
 
     def start_voice(self):
         if self.listening:
             return
         self.listening = True
+        self.start_listening_button.configure(state="disabled")
+        self.stop_listening_button.configure(state="normal")
+        self._append("System", "Continuous listening started.")
         thread = threading.Thread(target=self._listen, daemon=True)
         thread.start()
+
+    def stop_voice(self):
+        if not self.listening:
+            return
+        self.listening = False
+        self.start_listening_button.configure(state="normal")
+        self.stop_listening_button.configure(state="disabled")
+        self._append("System", "Listening stopped.")
 
     def _listen(self):
         try:
@@ -347,33 +727,57 @@ class ChatBotWindow:
                 ),
             )
             self.listening = False
+            self.root.after(0, self._reset_listening_buttons)
             return
 
         try:
             recognizer = sr.Recognizer()
             with sr.Microphone() as microphone:
                 recognizer.adjust_for_ambient_noise(microphone, duration=0.8)
-                self.root.after(0, lambda: self._append("System", "Listening..."))
-                audio = recognizer.listen(microphone, phrase_time_limit=12)
-            text = recognizer.recognize_google(audio)
-            self.root.after(0, lambda: self._handle_voice(text))
+                while self.listening:
+                    try:
+                        audio = recognizer.listen(
+                            microphone,
+                            timeout=1,
+                            phrase_time_limit=12,
+                        )
+                        text = recognizer.recognize_google(audio)
+                        self.root.after(
+                            0,
+                            lambda recognized=text: self._handle_voice(recognized),
+                        )
+                    except sr.WaitTimeoutError:
+                        continue
+                    except sr.UnknownValueError:
+                        continue
         except Exception as error:
+            error_message = str(error)
             self.root.after(
                 0,
                 lambda: messagebox.showerror(
                     "Voice error",
-                    f"Could not recognize speech: {error}",
+                    f"Could not recognize speech: {error_message}",
                 ),
             )
         finally:
             self.listening = False
+            self.root.after(0, self._reset_listening_buttons)
+
+    def _reset_listening_buttons(self):
+        self.listening = False
+        self.start_listening_button.configure(state="normal")
+        self.stop_listening_button.configure(state="disabled")
 
     def _handle_voice(self, text):
         self._append("You (voice)", text)
         response = self.bot.respond(text, source="voice")
         self._append("Bot", response)
+        if self._is_clear_history_command(text):
+            self.database.clear_conversations()
+            self._clear_chat_screen()
 
     def on_close(self):
+        self.listening = False
         self.database.close()
         self.root.destroy()
 
