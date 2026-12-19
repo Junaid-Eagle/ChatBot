@@ -13,7 +13,10 @@ from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 
 
-BASE_DIR = str(Path(__file__).resolve().parent)
+if getattr(sys, "frozen", False):
+    BASE_DIR = str(Path(sys.executable).resolve().parent)
+else:
+    BASE_DIR = str(Path(__file__).resolve().parent)
 DATABASE_PATH = str(Path(BASE_DIR) / "voice_database.db")
 
 
