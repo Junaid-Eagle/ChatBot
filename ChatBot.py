@@ -13,7 +13,10 @@ from urllib.parse import quote_plus
 from urllib.request import Request, urlopen
 
 
-BASE_DIR = str(Path(__file__).resolve().parent)
+if getattr(sys, "frozen", False):
+    BASE_DIR = str(Path(sys.executable).resolve().parent)
+else:
+    BASE_DIR = str(Path(__file__).resolve().parent)
 DATABASE_PATH = str(Path(BASE_DIR) / "voice_database.db")
 
 
@@ -156,6 +159,16 @@ class VoiceDatabase:
             row = self.connection.execute("SELECT COUNT(*) FROM training").fetchone()
         return row[0]
 
+    def status(self):
+        with self.lock:
+            training_count = self.connection.execute(
+                "SELECT COUNT(*) FROM training"
+            ).fetchone()[0]
+            conversation_count = self.connection.execute(
+                "SELECT COUNT(*) FROM conversations"
+            ).fetchone()[0]
+        return training_count, conversation_count, self.path
+
     @staticmethod
     def normalize(text):
         text = re.sub(r"[^\w\s]", " ", text.lower())
@@ -184,12 +197,10 @@ class LocalChatBot:
         self.correction_question = None
         self.last_answer_question = None
         self.last_answer_text = None
-        self.correction_mode = False
-        self.correction_question = None
-        self.last_answer_question = None
-        self.last_answer_text = None
         self.last_candidate = None
         self.last_web_query = None
+        self.google_mode = False
+        self.database_mode = False
 
     def search_internet(self, query, max_results=3):
         query = query.strip()
@@ -248,12 +259,91 @@ class LocalChatBot:
 
         return f"No direct answer was found. Google search: https://www.google.com/search?q={quote_plus(query)}"
 
+    def search_google(self, query, max_results=3):
+        query = query.strip()
+        if not query:
+            return "Please enter a Google search question."
+
+        try:
+            google_url = "https://www.google.com/search?q=" + quote_plus(query)
+            request = Request(
+                google_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 Chrome/131 Safari/537.36"
+                    )
+                },
+            )
+            with urlopen(request, timeout=10) as response:
+                html = response.read().decode("utf-8", errors="ignore")
+
+            title_matches = re.findall(
+                r"<h3[^>]*>(.*?)</h3>",
+                html,
+                re.IGNORECASE | re.DOTALL,
+            )
+            titles = []
+            for title in title_matches:
+                title = re.sub(r"<[^>]+>", "", title)
+                title = re.sub(r"\s+", " ", title).strip()
+                if title and title not in titles:
+                    titles.append(title)
+                if len(titles) >= max_results:
+                    break
+
+            if titles:
+                results = "\n".join(
+                    f"{index}. {title}"
+                    for index, title in enumerate(titles, start=1)
+                )
+                return (
+                    f"Google search answer for '{query}':\n"
+                    f"{results}\n\n"
+                    f"Source: {google_url}"
+                )
+        except Exception as error:
+            google_error = str(error)
+        else:
+            google_error = ""
+
+        fallback = self.search_internet(query, max_results)
+        if "Internet search failed:" not in fallback:
+            return fallback
+        if google_error:
+            return f"Google connection failed: {google_error}"
+        return f"No Google answer was found. Search: https://www.google.com/search?q={quote_plus(query)}"
+
     def respond(self, user_text, source="text"):
         text = user_text.strip()
         if not text:
             return "Please say or type something."
 
         lowered = text.lower()
+        lowered = re.sub(r"[\s]+", " ", lowered).strip()
+        lowered = re.sub(r"^\s*(please\s+)?", "", lowered)
+
+        google_database_variants = (
+            "connect to google database",
+            "connect google database",
+            "google database",
+        )
+        if (
+            lowered in google_database_variants
+            or "connect to google database connect to google" in lowered
+        ):
+            text = "connect to google"
+            lowered = "connect to google"
+
+        if (
+            "connect to voice database" in lowered
+            or "connect voice database" in lowered
+            or "connect to voice data" in lowered
+            or "connect to local data" in lowered
+            or "connect to local database" in lowered
+        ):
+            text = "connect to voice database"
+            lowered = "connect to voice database"
         save_commands = {
             "please save it",
             "save it",
@@ -326,6 +416,89 @@ class LocalChatBot:
                 self.last_candidate = None
             else:
                 bot_text = "There is no recent result to save."
+        elif lowered in {
+            "connect to voice database",
+            "connect voice database",
+            "open voice database",
+            "start voice database",
+            "connect to database",
+            "connect to voice data",
+            "connect voice data",
+            "connect to local database",
+            "connect local database",
+            "connect to local data",
+            "connect local data",
+        }:
+            try:
+                training_count, conversation_count, database_path = (
+                    self.database.status()
+                )
+                self.database_mode = True
+                self.google_mode = False
+                bot_text = (
+                    "Connected to the local voice database.\n"
+                    f"Training answers: {training_count}\n"
+                    f"Conversation records: {conversation_count}\n"
+                    f"Database: {database_path}"
+                )
+            except Exception as error:
+                self.database_mode = False
+                bot_text = f"Could not connect to the voice database: {error}"
+        elif lowered in {
+            "disconnect voice database",
+            "close voice database",
+            "stop voice database",
+            "disconnect database",
+        }:
+            self.database_mode = False
+            bot_text = "Voice database mode stopped."
+        elif (
+            lowered in {
+                "connect to google",
+                "connect google",
+                "open google",
+                "start google",
+            }
+        ):
+            self.google_mode = True
+            bot_text = "Connected to Google search. What should I search?"
+        elif lowered in {
+            "disconnect google",
+            "close google",
+            "stop google search",
+        }:
+            self.google_mode = False
+            bot_text = "Google search mode stopped."
+        elif (
+            lowered.startswith("connect to google ")
+            or lowered.startswith("connect google ")
+            or lowered.startswith("google search ")
+        ):
+            if lowered.startswith("connect to google and search "):
+                query = text[len("connect to google and search "):].strip()
+            elif lowered.startswith("connect google and search "):
+                query = text[len("connect google and search "):].strip()
+            elif lowered.startswith("connect to google "):
+                query = text[len("connect to google "):].strip()
+            elif lowered.startswith("connect google "):
+                query = text[len("connect google "):].strip()
+            elif lowered.startswith("google search "):
+                query = text[len("google search "):].strip()
+            else:
+                query = text.strip()
+            self.google_mode = True
+            bot_text = self.search_google(query)
+            self.last_candidate = bot_text
+            self.last_web_query = query
+        elif self.google_mode and not (
+            lowered.startswith("google ")
+            or lowered.startswith("search ")
+            or lowered.startswith("search for ")
+            or lowered.startswith("look up ")
+        ):
+            bot_text = self.search_google(text)
+            self.last_candidate = bot_text
+            self.last_web_query = text
         elif (
             lowered in {
                 "the answer is wrong",
@@ -475,6 +648,8 @@ class LocalChatBot:
                 "Or say: remember that <information>\n"
                 "Say 'please save it' to save the latest answer.\n"
                 "Say 'search for <topic>' or 'google <topic>' for internet search.\n"
+                "Say 'connect to Google' to search Google continuously.\n"
+                "Say 'connect to voice database' to connect the local database.\n"
                 "Ask me naturally, or use /status."
             )
         elif (
@@ -491,7 +666,7 @@ class LocalChatBot:
                 query = text[len("google "):].strip()
             else:
                 query = text[len("look up "):].strip()
-            bot_text = self.search_internet(query)
+            bot_text = self.search_google(query)
             self.last_candidate = bot_text
             self.last_web_query = query
         elif (
@@ -525,6 +700,8 @@ class LocalChatBot:
             self.overwrite_question = None
             self.awaiting_overwrite_question = False
             self.database.clear_conversations()
+            self.google_mode = False
+            self.database_mode = False
             bot_text = "History cleared."
         else:
             match = self.database.find_answer(text)
